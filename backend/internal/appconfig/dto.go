@@ -66,6 +66,16 @@ type AppConfigUpdateDto struct {
 	CIMDURLAllowlist                   string `json:"cimdUrlAllowlist" binding:"omitempty,cimd_url_allowlist"`
 	AutoCreateClientSecret             string `json:"autoCreateClientSecret" binding:"required,boolean_string"`
 	EnabledFeatures                    string `json:"enabledFeatures" binding:"omitempty,json_string_array"`
+
+	// Fork: dynamic background. Kept as the last block, after a blank line, so gofmt aligns it on its own and upstream lines never change
+	DynamicBackgroundEnabled      string `json:"dynamicBackgroundEnabled" binding:"required,boolean_string"`
+	DynamicBackgroundTheme        string `json:"dynamicBackgroundTheme" binding:"required,oneof=Ember Ocean Forest Sunset Lavender Cherry Gold Midnight Neon Monochrome"`
+	DynamicBackgroundDensity      string `json:"dynamicBackgroundDensity" binding:"required,numeric"`
+	DynamicBackgroundFlowSpeed    string `json:"dynamicBackgroundFlowSpeed" binding:"required,numeric"`
+	DynamicBackgroundNoiseScale   string `json:"dynamicBackgroundNoiseScale" binding:"required,numeric"`
+	DynamicBackgroundTurbulence   string `json:"dynamicBackgroundTurbulence" binding:"required,numeric"`
+	DynamicBackgroundTrailFade    string `json:"dynamicBackgroundTrailFade" binding:"required,numeric"`
+	DynamicBackgroundParticleSize string `json:"dynamicBackgroundParticleSize" binding:"required,numeric"`
 }
 
 func (a AppConfigUpdateDto) Validate() error {

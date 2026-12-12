@@ -21,6 +21,8 @@
 	import AppConfigOidcForm from '../forms/app-config-oidc-form.svelte';
 	import AppConfigSigninForm from '../forms/app-config-signin-form.svelte';
 	import AppConfigSignupForm from '../forms/app-config-signup-form.svelte';
+	// Fork: kept last so upstream's alphabetical additions above don't collide with it
+	import AppConfigDynamicBackgroundForm from '../forms/app-config-dynamic-background-form.svelte';
 
 	let { data } = $props();
 
@@ -93,6 +95,12 @@
 			label: m.appearance(),
 			intro: () => m.config_appearance_intro({ appName }),
 			docs: 'https://pocket-id.org/docs/configuration/appearance'
+		},
+		// Fork: dynamic background
+		{
+			id: 'dynamic-background',
+			label: m.dynamic_background(),
+			intro: m.config_dynamic_background_intro
 		}
 	]);
 
@@ -215,6 +223,12 @@
 							envOverrides={data.envOverrides}
 							oidcConfiguration={data.oidcConfiguration!}
 							showCimd={!!data.features?.cimd.enabled}
+							callback={updateAppConfig}
+						/>
+					{:else if data.category === 'dynamic-background'}
+						<AppConfigDynamicBackgroundForm
+							{appConfig}
+							envOverrides={data.envOverrides}
 							callback={updateAppConfig}
 						/>
 					{:else}

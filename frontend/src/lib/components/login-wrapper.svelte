@@ -19,6 +19,12 @@
 	import { reducedMotion } from '#lib/components/appearance/appearance.svelte.ts';
 	import { fade } from 'svelte/transition';
 	import { MediaQuery } from 'svelte/reactivity';
+	// Fork: dynamic background
+	import DynamicBackground from '#lib/components/dynamic-background/dynamic-background.svelte';
+	import type { DynamicBackgroundConfig } from '#lib/components/dynamic-background/themes.ts';
+	import appConfigStore from '#lib/stores/application-configuration-store.ts';
+	import { mode } from 'mode-watcher';
+	import { onMount } from 'svelte';
 
 	let {
 		children,
@@ -41,7 +47,34 @@
 	const isCard = new MediaQuery('(min-width: 640px)');
 	// Matches the lg breakpoint where a wide card splits into two columns
 	const isTwoColumn = new MediaQuery('(min-width: 1024px)');
-	const photo = $derived(backgroundImageExists !== false);
+	// Fork: the dynamic background takes the photo's place wherever the photo would show, so every layout keeps its shape
+	// It needs OffscreenCanvas, and visitors who prefer reduced motion (or an admin who turned animations off) get the photo
+	let canUseDynamic = $state(false);
+	let dynamicFailed = $state(false);
+	onMount(() => {
+		canUseDynamic =
+			typeof HTMLCanvasElement !== 'undefined' &&
+			'transferControlToOffscreen' in HTMLCanvasElement.prototype;
+	});
+	const useDynamic = $derived(
+		!!$appConfigStore.dynamicBackgroundEnabled &&
+			canUseDynamic &&
+			!dynamicFailed &&
+			!reducedMotion.current
+	);
+	// Fresh seed each mount so the pattern differs per visit
+	const randomSeed = Math.floor(Math.random() * 4294967295) + 1;
+	const dynamicConfig = $derived<DynamicBackgroundConfig>({
+		theme: $appConfigStore.dynamicBackgroundTheme,
+		seed: randomSeed,
+		density: $appConfigStore.dynamicBackgroundDensity,
+		flowSpeed: $appConfigStore.dynamicBackgroundFlowSpeed,
+		noiseScale: $appConfigStore.dynamicBackgroundNoiseScale,
+		turbulence: $appConfigStore.dynamicBackgroundTurbulence,
+		trailFade: $appConfigStore.dynamicBackgroundTrailFade,
+		particleSize: $appConfigStore.dynamicBackgroundParticleSize
+	});
+	const photo = $derived(useDynamic || backgroundImageExists !== false);
 	// The panel layout puts the content beside the photo on desktop instead of on it, so without a photo the card stays
 	const split = $derived(appearance.saved.signInLayout === 'panel' && isTwoColumn.current && photo);
 	// The second column of a wide step becomes a sheet on the photo, so only a wide step without one widens the content
@@ -273,18 +306,37 @@
 		>
 			<!-- On phones the photo fills the strip above the full-width sheet and follows its top edge, on wider screens it is the backdrop behind the card -->
 			<!-- Its height only transitions while the sheet slides, so a page that opens without a slide does not zoom the photo -->
-			<img
-				src={cachedBackgroundImage.getUrl()}
-				alt=""
-				class={cn(
-					'pointer-events-none absolute inset-x-0 top-0 h-(--strip) w-full object-cover opacity-0 transition-opacity duration-(--dur-slow) ease-in-out sm:h-full',
-					resizing && 'transition-[opacity,height]',
-					photoLoaded && 'opacity-100'
-				)}
-				style:--strip="{fullHeight ? 0 : innerHeight - cardHeight + 12}px"
-				onload={() => (backgroundImageExists = photoLoaded = true)}
-				onerror={() => (backgroundImageExists = false)}
-			/>
+			<!-- Fork: the dynamic background fills the photo's box -->
+			{#if useDynamic}
+				<div
+					class={cn(
+						'pointer-events-none absolute inset-x-0 top-0 h-(--strip) w-full sm:h-full',
+						resizing && 'transition-[height]'
+					)}
+					style:--strip="{fullHeight ? 0 : innerHeight - cardHeight + 12}px"
+					data-dynamic-background
+				>
+					<DynamicBackground
+						config={dynamicConfig}
+						mode={mode.current ?? 'dark'}
+						class="h-full w-full"
+						onfallback={() => (dynamicFailed = true)}
+					/>
+				</div>
+			{:else}
+				<img
+					src={cachedBackgroundImage.getUrl()}
+					alt=""
+					class={cn(
+						'pointer-events-none absolute inset-x-0 top-0 h-(--strip) w-full object-cover opacity-0 transition-opacity duration-(--dur-slow) ease-in-out sm:h-full',
+						resizing && 'transition-[opacity,height]',
+						photoLoaded && 'opacity-100'
+					)}
+					style:--strip="{fullHeight ? 0 : innerHeight - cardHeight + 12}px"
+					onload={() => (backgroundImageExists = photoLoaded = true)}
+					onerror={() => (backgroundImageExists = false)}
+				/>
+			{/if}
 
 			<!-- The second column of a wide step rises onto the photo, so the content panel keeps its width -->
 			{#if sheet}

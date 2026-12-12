@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type APIRequestContext } from '@playwright/test';
 import { users } from '../data';
 import { setAppConfigValues } from '../utils/app-config.util';
 import { cleanupBackend } from '../utils/cleanup.util';
@@ -514,4 +514,65 @@ test.describe('Update application images', () => {
 			unsavedChangesBar(page).getByText('File must be of type PNG or JPEG', { exact: true })
 		).toBeVisible();
 	});
+});
+
+// Fork: dynamic background (ported to v3 on 2026-12-12: categories are URLs, the admin API is under /api/admin)
+test.describe('Update dynamic background configuration', () => {
+	test('should configure dynamic background', async ({ page }) => {
+		await page.goto(`${configUrl}/dynamic-background`);
+		await page.getByLabel('Enable dynamic background').click();
+		await page.getByRole('button', { name: 'Ocean', exact: true }).click();
+		await saveUnsavedChanges(page);
+
+		await page.reload();
+		await expect(page.getByLabel('Enable dynamic background')).toBeChecked();
+
+		// The sign-in page renders the animation in place of the photo when it is on
+		await page.context().clearCookies();
+		await page.goto('/login');
+		await expect(page.locator('[data-dynamic-background] canvas')).toBeVisible();
+	});
+
+	// Reads the live config as a flat key/value object, so the payloads below carry every field the DTO marks as
+	// required. A partial body would be rejected by request binding before validateDynamicBackground ever runs,
+	// which would make these tests pass even if the range check were deleted.
+	async function fetchConfig(request: APIRequestContext) {
+		const res = await request.get('/api/admin/application-configuration');
+		expect(res.ok()).toBe(true);
+		return Object.fromEntries(
+			((await res.json()) as Array<{ key: string; value: string }>).map(({ key, value }) => [
+				key,
+				value
+			])
+		);
+	}
+
+	test('should accept in-range dynamic background values via API', async ({ request }) => {
+		const config = await fetchConfig(request);
+		const res = await request.put('/api/admin/application-configuration', {
+			data: { ...config, dynamicBackgroundEnabled: 'true', dynamicBackgroundDensity: '0.05' }
+		});
+		// The baseline: this body passes binding, so a 400 below can only come from the range check itself
+		expect(res.status()).toBe(200);
+	});
+
+	// min/max come from validateDynamicBackground in backend/internal/appconfig/service.go
+	const outOfRange = [
+		{ key: 'dynamicBackgroundDensity', value: '9999' }, // max 0.2
+		{ key: 'dynamicBackgroundFlowSpeed', value: '100' }, // max 10
+		{ key: 'dynamicBackgroundNoiseScale', value: '0' }, // min 0.0001
+		{ key: 'dynamicBackgroundTurbulence', value: '31' }, // max 30
+		{ key: 'dynamicBackgroundTrailFade', value: '0.95' }, // max 0.9
+		{ key: 'dynamicBackgroundParticleSize', value: '1001' } // max 1000
+	];
+	for (const { key, value } of outOfRange) {
+		test(`should reject out-of-range ${key} via API`, async ({ request }) => {
+			const config = await fetchConfig(request);
+			const res = await request.put('/api/admin/application-configuration', {
+				data: { ...config, [key]: value }
+			});
+			expect(res.status()).toBe(400);
+			expect(await res.text()).toContain(key);
+		});
+	}
 });

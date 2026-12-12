@@ -1467,5 +1467,18 @@
 	"sign_in_again_picking_up": "Picking up where you left off…",
 	"sudo_description": "Confirm with your passkey to make this change.",
 	"sudo_confirmed": "Confirmed",
-	"sudo_finishing": "Making your change…"
+	"sudo_finishing": "Making your change…",
+	"dynamic_background": "Dynamic background",
+	"enable_dynamic_background": "Enable dynamic background",
+	"dynamic_background_description": "Replaces the sign-in page photo with a live flow-field animation.",
+	"customize_pattern": "Customize pattern",
+	"theme": "Theme",
+	"particle_density": "Particle density",
+	"flow_speed": "Flow speed",
+	"noise_scale": "Noise scale",
+	"turbulence": "Turbulence",
+	"trail_fade": "Trail fade",
+	"particle_size": "Particle size",
+	"reset_to_defaults": "Reset to defaults",
+	"config_dynamic_background_intro": "A live, animated background for the sign-in page. It shows wherever the sign-in photo would, and visitors who prefer reduced motion get the photo instead."
 }

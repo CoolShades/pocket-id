@@ -227,6 +227,16 @@ func TestValidationResponseUsesAppConfigTypeMessages(t *testing.T) {
 		EmailLoginCodesForAdmins: "false",
 		EmailVerification:        "disabled",
 		AutoCreateClientSecret:   "true",
+
+		// Fork: dynamic background (required fields, so a valid payload must carry them)
+		DynamicBackgroundEnabled:      "false",
+		DynamicBackgroundTheme:        "Neon",
+		DynamicBackgroundDensity:      "0.0376",
+		DynamicBackgroundFlowSpeed:    "2.36",
+		DynamicBackgroundNoiseScale:   "0.015",
+		DynamicBackgroundTurbulence:   "8",
+		DynamicBackgroundTrailFade:    "0.355",
+		DynamicBackgroundParticleSize: "236",
 	}
 	payload, err := json.Marshal(input)
 	require.NoError(t, err)

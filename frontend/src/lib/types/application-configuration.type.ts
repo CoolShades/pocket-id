@@ -19,6 +19,15 @@ export type AppConfig = {
 	tracingEnabled: boolean;
 	iconLibrary: 'default' | 'custom' | 'disabled';
 	smtpEnabled: boolean;
+	// Fork: dynamic background (public, read by the sign-in page)
+	dynamicBackgroundEnabled: boolean;
+	dynamicBackgroundTheme: string;
+	dynamicBackgroundDensity: number;
+	dynamicBackgroundFlowSpeed: number;
+	dynamicBackgroundNoiseScale: number;
+	dynamicBackgroundTurbulence: number;
+	dynamicBackgroundTrailFade: number;
+	dynamicBackgroundParticleSize: number;
 };
 
 export type AllAppConfig = AppConfig & {
