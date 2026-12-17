@@ -1,0 +1,407 @@
+name: Auto-sync with upstream releases
+
+# Daily: if upstream has published a new release that the feature branch does
+# not contain yet, sync main to the release tag, REBASE the feature commits
+# onto it, resolve conflicts automatically (union merge driver for append-only
+# hotspots, then OpenCode driving Qwen Flash-Next on coolshades-hpc for the
+# rest), run the verification gate (go build + unit tests, frontend build +
+# svelte-check, both Dockerfiles) and force-push the feature branch. Only when
+# that fails is a human asked, via a single issue per release.
+#
+# Two jobs: `check` is a cheap no-op most days; `sync` joins the tailnet as an
+# ephemeral node (tailscale/github-action, tag:ci) so it can reach the model on
+# hpc, then leaves. The ACL only lets tag:ci reach hpc:18020.
+#
+# Secrets / variables:
+#   SYNC_PAT              PAT with contents+workflows write (push main/feature)
+#   TS_OAUTH_CLIENT_ID    Tailscale OAuth client (scope auth_keys write, tag:ci)
+#   TS_OAUTH_SECRET
+#   HPC_QWEN_API_KEY      vLLM API key on hpc                 (secret)
+#   HPC_QWEN_BASE_URL     e.g. http://100.125.96.35:18020/v1  (variable)
+#   CLAUDE_CODE_OAUTH_TOKEN  optional: Claude Code fallback when the local model gives up (secret)
+# Scripts live in .github/sync/ and can be run locally the same way; .github/sync/PORTING.md is the
+# agent's map of the feature and the rules learned from earlier ports.
+#
+# Shape of the branches (since v3.0.0, 2026-12-12):
+#   main                     = <upstream release tag> + ONE overlay commit (this workflow, build-fork.yml,
+#                              .github/sync/). Rebuilt on every sync, never merged into: upstream cuts some
+#                              releases from maintenance branches (2.19.x from v2), and merging those into a
+#                              long-lived main made v3.0.0 unmergeable.
+#   feat/dynamic-background  = main + ONE feature commit. Each push builds v<version>-dynbg.<run>, which Flux
+#                              deploys within the current major only.
+# A new MAJOR release is never synced on its own: the job opens a "sync-major" issue (the Matrix watcher
+# relays it) and waits for:  gh workflow run auto-sync.yml -f allow_major=<major>
+#
+# Every sync attempt leaves a record: an artifact (conflict hunks before/after
+# each agent round, agent transcripts + OpenCode session store, verify logs),
+# the job summary, and a comment on the permanent "auto-sync log" issue.
+
+on:
+  schedule:
+    - cron: "0 3 * * *" # daily 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "Feature branch to rebase onto the latest release"
+        required: false
+        default: "feat/dynamic-background"
+      allow_major:
+        description: "Approve syncing to this new major version (e.g. 4)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: auto-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: pocket-id/pocket-id
+  TARGET_BRANCH: ${{ github.event.inputs.target_branch || 'feat/dynamic-background' }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      synced: ${{ steps.check.outputs.synced }}
+      major_blocked: ${{ steps.major.outputs.blocked }}
+    steps:
+      - name: Find latest upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=$(gh api "repos/${{ env.UPSTREAM_REPO }}/releases/latest" --jq .tag_name)
+          [ -n "$TAG" ] || { echo "::error::Could not determine the latest upstream release."; exit 1; }
+          echo "Latest upstream release: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether the release is already synced
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=${{ steps.release.outputs.tag }}
+          # compare BASE...HEAD: "behind"/"identical" = HEAD (the release) is already an ancestor of BASE (the feature branch)
+          STATUS=$(gh api "repos/${{ env.GH_REPO }}/compare/${{ env.TARGET_BRANCH }}...${UPSTREAM_REPO%%/*}:${TAG}" --jq .status)
+          # "behind" or "identical" = the release commit is already an ancestor of the feature branch
+          if [ "$STATUS" = "behind" ] || [ "$STATUS" = "identical" ]; then
+            echo "Release ${TAG} is already contained in ${{ env.TARGET_BRANCH }} — nothing to do."
+            echo "synced=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release ${TAG} is not yet in ${{ env.TARGET_BRANCH }} (compare status: ${STATUS}) — syncing."
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Major-version gate
+        id: major
+        if: steps.check.outputs.synced == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALLOW_MAJOR: ${{ github.event.inputs.allow_major }}
+        run: |
+          TAG=${{ steps.release.outputs.tag }}
+          NEW=$(echo "${TAG#v}" | cut -d. -f1)
+          CUR=$(gh api "repos/${{ env.GH_REPO }}/contents/.version?ref=${{ env.TARGET_BRANCH }}" --jq .content | base64 -d | tr -d '[:space:]' | cut -d. -f1)
+          echo "current major ${CUR}, release major ${NEW}"
+          if [ "$NEW" -gt "$CUR" ] && [ "$ALLOW_MAJOR" != "$NEW" ]; then
+            echo "blocked=true" >> "$GITHUB_OUTPUT"
+            gh label create sync-major --color 5319E7 --description "New upstream major waiting for approval" 2>/dev/null || true
+            if [ -z "$(gh issue list --label sync-major --state open --search "${TAG} in:title" --json number --jq '.[0].number // empty')" ]; then
+              gh issue create --label sync-major --title "auto-sync: ${TAG} is a new major (v${CUR} → v${NEW}), approve to port" --body \
+                "Upstream released **${TAG}**, a new major version. Majors can restructure the code the feature hooks into and can change data on disk one way, so the sync waits for approval. Read the release notes, then approve with:
+
+          \`\`\`
+          gh workflow run auto-sync.yml -R ${{ env.GH_REPO }} -f allow_major=${NEW}
+          \`\`\`
+
+          Prod stays on v${CUR}: Flux follows v${CUR}.x tags only, so moving prod to v${NEW} is also a manifest change (policy range, and anything the release notes require)."
+            fi
+            echo "::warning::${TAG} is a new major; waiting for allow_major=${NEW}"
+          else
+            echo "blocked=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync:
+    needs: check
+    if: needs.check.outputs.synced == 'false' && needs.check.outputs.major_blocked != 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      SYNC_AGENT: opencode
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      HPC_QWEN_BASE_URL: ${{ vars.HPC_QWEN_BASE_URL }}
+      HPC_QWEN_API_KEY: ${{ secrets.HPC_QWEN_API_KEY }}
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT }}
+
+      - name: Configure git identity and log dir
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p "$RUNNER_TEMP/sync-logs"
+          echo "SYNC_LOG_DIR=$RUNNER_TEMP/sync-logs" >> "$GITHUB_ENV"
+
+      - name: Join the tailnet (ephemeral node, tag:ci)
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: 100.125.96.35
+
+      - name: Check the model on hpc is reachable
+        run: |
+          set -o pipefail
+          : "${HPC_QWEN_BASE_URL:?repo variable HPC_QWEN_BASE_URL is not set}"
+          : "${HPC_QWEN_API_KEY:?repo secret HPC_QWEN_API_KEY is not set}"
+          curl -fsS -m 20 -H "Authorization: Bearer ${HPC_QWEN_API_KEY}" "${HPC_QWEN_BASE_URL}/models" \
+            | jq -r '.data[].id' | sed 's/^/model: /'
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/${{ env.UPSTREAM_REPO }}.git
+          git fetch upstream main --tags
+
+      # ---- toolchain -----------------------------------------------------------
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Install OpenCode
+        run: |
+          npm install -g opencode-ai@1.19.0
+          opencode --version
+      - name: Install Claude Code (fallback agent)
+        if: env.HAS_CLAUDE == 'true'
+        env:
+          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude --version
+
+      # ---- sync ---------------------------------------------------------------
+      - name: Rebuild main as the release tag + the fork's overlay commit
+        run: |
+          OLD_MAIN=$(git rev-parse origin/main)
+          echo "OLD_MAIN=${OLD_MAIN}" >> "$GITHUB_ENV"
+          git checkout -q -B main "${TAG}^{commit}"
+          # The overlay = only the fork's own CI files, taken from the old main; upstream's tree is untouched.
+          git checkout "$OLD_MAIN" -- .github/sync .github/workflows/auto-sync.yml .github/workflows/build-fork.yml
+          git commit -q -m "ci(fork): sync and build tooling on top of ${TAG}"
+          git push --force-with-lease="main:${OLD_MAIN}" origin main
+          echo "main = ${TAG} + overlay ($(git rev-parse --short HEAD))"
+
+      - name: Rebase ${{ env.TARGET_BRANCH }} onto main
+        id: rebase
+        env:
+          SYNC_CONFLICTS_FILE: ${{ runner.temp }}/sync-logs/conflicts.txt
+        run: |
+          set -o pipefail
+          mkdir -p "$SYNC_LOG_DIR"
+          echo "old-tip $(git rev-parse origin/${{ env.TARGET_BRANCH }})" > "$SYNC_LOG_DIR/refs.txt"
+          # Run the scripts from outside the tree: the checkout switches branches underneath them.
+          rm -rf "${{ runner.temp }}/sync" && cp -r .github/sync "${{ runner.temp }}/sync"
+          git branch -f ${{ env.TARGET_BRANCH }} origin/${{ env.TARGET_BRANCH }}
+          # Replay only the feature commit(s): everything after the old main tip
+          export REBASE_FROM="$OLD_MAIN" SYNC_ONTO=main
+          if "${{ runner.temp }}/sync/rebase.sh" "$TAG" main "${{ env.TARGET_BRANCH }}" 2>&1 | tee "$SYNC_LOG_DIR/rebase.log"; then
+            echo "status=rebased" >> "$GITHUB_OUTPUT"
+          elif [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "local model gave up on the conflicts; trying Claude"
+            git checkout -q -f "${{ env.TARGET_BRANCH }}"
+            if SYNC_AGENT=claude SYNC_LOG_DIR="$SYNC_LOG_DIR/claude" "${{ runner.temp }}/sync/rebase.sh" "$TAG" main "${{ env.TARGET_BRANCH }}" 2>&1 | tee "$SYNC_LOG_DIR/rebase-claude.log"; then
+              echo "status=rebased" >> "$GITHUB_OUTPUT"; echo "agent=claude" >> "$GITHUB_OUTPUT"
+            else
+              echo "status=conflict" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify
+        id: verify
+        if: steps.rebase.outputs.status == 'rebased'
+        env:
+          SYNC_ONTO: main
+        run: |
+          set -o pipefail
+          LOG="$SYNC_LOG_DIR/verify-1.log"
+          SYNC="${{ runner.temp }}/sync"
+          if "$SYNC/verify.sh" 2>&1 | tee "$LOG"; then
+            echo "status=passed" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "verify failed — asking the agent to fix it"
+          if "$SYNC/ai-assist.sh" verify "$TAG" "$LOG"; then
+            git diff > "$SYNC_LOG_DIR/verify-fix.diff" || true
+            git add -A
+            git commit --amend --no-edit
+            if "$SYNC/verify.sh" 2>&1 | tee "$SYNC_LOG_DIR/verify-2.log"; then
+              echo "status=passed" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          fi
+          if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+            echo "local model could not fix the gate; trying Claude"
+            LOG=$(ls -t "$SYNC_LOG_DIR"/verify-*.log | head -1)
+            if SYNC_AGENT=claude SYNC_LOG_TAG=verify-claude "$SYNC/ai-assist.sh" verify "$TAG" "$LOG"; then
+              git diff > "$SYNC_LOG_DIR/verify-fix-claude.diff" || true
+              git add -A
+              git commit --amend --no-edit
+              if "$SYNC/verify.sh" 2>&1 | tee "$SYNC_LOG_DIR/verify-3.log"; then
+                echo "status=passed" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+            fi
+          fi
+          echo "status=failed" >> "$GITHUB_OUTPUT"
+
+      - name: Push rebased ${{ env.TARGET_BRANCH }}
+        if: steps.verify.outputs.status == 'passed'
+        run: |
+          git push --force-with-lease="${{ env.TARGET_BRANCH }}:$(git rev-parse origin/${{ env.TARGET_BRANCH }})" origin "${{ env.TARGET_BRANCH }}"
+          echo "new-tip $(git rev-parse HEAD)" >> "$SYNC_LOG_DIR/refs.txt"
+          echo "Pushed ${{ env.TARGET_BRANCH }} rebased onto ${TAG}."
+
+      # ---- record what happened, pass or fail --------------------------------
+      - name: Upload sync logs
+        id: artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-sync-${{ needs.check.outputs.tag }}-run${{ github.run_number }}
+          path: ${{ runner.temp }}/sync-logs
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Record in the auto-sync log
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REBASE: ${{ steps.rebase.outputs.status }}
+          VERIFY: ${{ steps.verify.outputs.status }}
+          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          L="$SYNC_LOG_DIR"
+          case "${REBASE:-none}/${VERIFY:-none}" in
+            rebased/passed) RESULT="✅ synced and pushed" ;;
+            rebased/failed) RESULT="❌ rebased, verification failed" ;;
+            conflict/*)     RESULT="❌ unresolved conflict" ;;
+            *)              RESULT="❌ failed before the rebase" ;;
+          esac
+          ROUNDS=$(ls "$L"/conflict-*-before.diff 2>/dev/null | wc -l | tr -d ' ')
+          {
+            echo "### ${{ env.TARGET_BRANCH }} → ${TAG}: ${RESULT}"
+            echo
+            echo "- run: ${RUN_URL}"
+            echo "- logs: ${ARTIFACT_URL:-no artifact} (90 days)"
+            echo "- agent: ${SYNC_AGENT} / ${SYNC_MODEL:-hpc-qwen/flash-next}"
+            echo "- refs: $(tr '\n' ' ' < "$L/refs.txt" 2>/dev/null)"
+            echo "- conflict rounds handed to the agent: ${ROUNDS}"
+            for b in "$L"/conflict-*-before.diff; do
+              [ -e "$b" ] || continue
+              n=$(basename "$b" -before.diff)
+              echo "  - ${n}: files with markers → $(grep -E '^diff --cc|^diff --git' "$b" | awk '{print $NF}' | sed 's#^b/##' | tr '\n' ' ')"
+              a="$L/${n}-after.diff"
+              [ -e "$a" ] && echo "    agent touched → $(grep -E '^diff --cc|^diff --git' "$a" | awk '{print $NF}' | sed 's#^b/##' | tr '\n' ' ')"
+            done
+            if [ -e "$L/verify-1.log" ]; then
+              echo "- gate, first pass: $(grep -E '^verify: ' "$L/verify-1.log" | tail -1)"
+              grep -E '::error::verify:' "$L/verify-1.log" | sed 's/::error::/  - /' | head -5
+            fi
+            [ -e "$L/verify-fix.diff" ] && echo "- agent fix pass touched → $(grep -E '^diff --git' "$L/verify-fix.diff" | awk '{print $NF}' | sed 's#^b/##' | tr '\n' ' ')"
+            [ -e "$L/verify-2.log" ] && echo "- gate, second pass: $(grep -E '^verify: ' "$L/verify-2.log" | tail -1)"
+          } > "$L/summary.md"
+          cat "$L/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+          # One permanent issue carries a comment per attempt, so the history
+          # outlives the 90-day artifact/log retention.
+          gh label create sync-log --color 0E8A16 --description "Permanent auto-sync history" 2>/dev/null || true
+          LOGISSUE=$(gh issue list --label sync-log --state open --json number --jq '.[0].number // empty')
+          if [ -z "$LOGISSUE" ]; then
+            LOGISSUE=$(gh issue create --title "auto-sync log" --label sync-log \
+              --body "One comment per upstream-release sync attempt (pass or fail), with links to the run and its forensic artifact. Keep open." \
+              | grep -oE '[0-9]+$')
+            gh issue pin "$LOGISSUE" 2>/dev/null || true
+          fi
+          gh issue comment "$LOGISSUE" -F "$L/summary.md"
+
+      # ---- a human is needed ---------------------------------------------------
+      - name: Ask for help
+        if: always() && steps.verify.outputs.status != 'passed'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TARGET=${{ env.TARGET_BRANCH }}
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          BODY="${{ runner.temp }}/issue.md"
+
+          if [ "${{ steps.rebase.outputs.status }}" = "conflict" ]; then
+            TITLE="auto-sync: ${TAG} needs a hand (merge conflict)"
+            {
+              echo "Rebasing **${TARGET}** onto **upstream release ${TAG}** stopped on conflicts the job could not resolve ([run](${RUN_URL}), [logs](${{ steps.artifact.outputs.artifact-url }}))."
+              echo; echo "Conflicting files:"; echo '```'
+              cat "$SYNC_LOG_DIR/conflicts.txt" 2>/dev/null || echo "(see run log)"
+              echo '```'
+              echo; echo "### Resolve locally"; echo '```bash'
+              echo "git fetch origin && git checkout ${TARGET} && git reset --hard origin/${TARGET}"
+              echo ".github/sync/rebase.sh ${TAG} origin/main ${TARGET}   # needs opencode + HPC_QWEN_* in the env, or SYNC_AGENT=claude"
+              echo "# or: git rebase origin/main, resolve, git rebase --continue"
+              echo ".github/sync/verify.sh"
+              echo "git push --force-with-lease origin ${TARGET}"
+              echo '```'
+            } > "$BODY"
+          elif [ "${{ steps.rebase.outputs.status }}" = "rebased" ]; then
+            ATTEMPT="sync-attempt/${TAG}"
+            git push --force origin "HEAD:refs/heads/${ATTEMPT}"
+            TITLE="auto-sync: ${TAG} needs a hand (verification failed)"
+            {
+              echo "**${TARGET}** was rebased onto **upstream release ${TAG}** but the verification gate failed, so nothing was pushed to ${TARGET} ([run](${RUN_URL}), [logs](${{ steps.artifact.outputs.artifact-url }}))."
+              echo "The rebased state is on branch \`${ATTEMPT}\`."
+              echo; echo "<details><summary>verify.sh output (tail)</summary>"; echo; echo '```'
+              tail -n 120 "$(ls -t "$SYNC_LOG_DIR"/verify-*.log | head -1)"
+              echo '```'; echo "</details>"
+              echo; echo "### Fix locally"; echo '```bash'
+              echo "git fetch origin && git checkout ${ATTEMPT}"
+              echo "# fix, then:"
+              echo ".github/sync/verify.sh && git commit -a --amend --no-edit"
+              echo "git push --force origin HEAD:${TARGET}"
+              echo '```'
+            } > "$BODY"
+          else
+            TITLE="auto-sync: ${TAG} needs a hand (job failed before the rebase)"
+            echo "The sync job for **${TAG}** failed before reaching the rebase step — see the [run](${RUN_URL})." > "$BODY"
+          fi
+
+          gh label create sync-conflict --color EA8A00 \
+            --description "Upstream release sync that needs a human" 2>/dev/null || true
+
+          # One open issue per release; older ones are superseded.
+          EXISTING=$(gh issue list --label sync-conflict --state open --json number,title \
+            --jq ".[] | select(.title | contains(\"${TAG} \")) | .number" | head -1)
+          gh issue list --label sync-conflict --state open --json number,title \
+            --jq ".[] | select(.title | contains(\"${TAG} \") | not) | .number" \
+            | while read -r n; do gh issue close "$n" -c "Superseded by the sync of ${TAG}."; done
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" -F "$BODY"
+          else
+            gh issue create --title "$TITLE" --label sync-conflict -F "$BODY"
+          fi
+          echo "::error::${TITLE}"
+          exit 1
